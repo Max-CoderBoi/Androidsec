@@ -143,9 +143,41 @@ def test_malformed_output_is_rejected():
     with pytest.raises(RemediationError) as info:
         service.generate(FINDING, [])
     assert info.value.code == "malformed_output"
+    assert "invalid JSON" in info.value.message
+
+
+def test_bad_request_includes_redacted_provider_detail():
+    import groq
+    import httpx
+
+    secret = "gsk_" + ("a" * 24)
+    body = {"error": {"message": f"Unsupported response option; key={secret}"}}
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(400, json=body, request=request)
+    error = groq.APIStatusError("bad request", response=response, body=body)
+    service, _ = _service(error)
+
+    with pytest.raises(RemediationError) as info:
+        service.generate(FINDING, [])
+
+    assert info.value.code == "provider_error"
+    assert "HTTP 400" in info.value.message
+    assert "Unsupported response option" in info.value.message
+    assert secret not in info.value.message
+    assert "REDACTED" in info.value.message
+
+
+def test_empty_provider_completion_has_specific_error():
+    service, _ = _service(None)
+    with pytest.raises(RemediationError) as info:
+        service.generate(FINDING, [])
+    assert info.value.code == "empty_output"
+    assert "no text" in info.value.message
 
 
 def test_schema_violation_is_rejected():
     bad = dict(VALID, recommended_fixes=[])
-    with pytest.raises(RemediationError):
+    with pytest.raises(RemediationError) as info:
         parse_output(json.dumps(bad))
+    assert info.value.code == "schema_violation"
+    assert "recommended_fixes: too_short" in info.value.message

@@ -57,6 +57,22 @@ class RemediationError(Exception):
         self.retry_after = retry_after
 
 
+def _provider_error_detail(body: Any) -> str:
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            detail = error.get("message") or error.get("detail") or error.get("type")
+        elif isinstance(error, str):
+            detail = error
+        else:
+            detail = body.get("message") or body.get("detail")
+    elif isinstance(body, str):
+        detail = body
+    else:
+        detail = ""
+    return truncate(redact(str(detail)), 500) if detail else ""
+
+
 def _prompt_value(value: Any, limit: int = 1200) -> Any:
     if isinstance(value, str):
         return truncate(redact(value), limit)
@@ -131,9 +147,29 @@ def build_messages(
 def parse_output(raw_text: str) -> RemediationOutput:
     try:
         data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        detail = f"invalid JSON at character {exc.pos}: {exc.msg}"
+        logger.warning("Groq remediation output rejected: %s", detail)
+        raise RemediationError(
+            "malformed_output",
+            f"Groq returned {detail}.",
+        ) from None
+    except TypeError:
+        logger.warning("Groq remediation output rejected: invalid response body")
+        raise RemediationError("malformed_output", "Groq returned an invalid response body.") from None
+    try:
         return RemediationOutput.model_validate(data)
-    except (json.JSONDecodeError, ValidationError, TypeError):
-        raise RemediationError("malformed_output", "The AI response was not in the expected format. Try again.") from None
+    except ValidationError as exc:
+        issues = [
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['type']}"
+            for error in exc.errors()[:4]
+        ]
+        detail = "; ".join(issues)
+        logger.warning("Groq remediation output failed schema validation: %s", detail)
+        raise RemediationError(
+            "schema_violation",
+            f"Groq returned JSON that does not match the remediation format ({detail}).",
+        ) from None
 
 
 def _client_factory(api_key: str, timeout: float) -> Any:
@@ -202,11 +238,19 @@ class GroqRemediationService:
             raise RemediationError("unsupported_model", "The configured Groq model is unavailable for this account.") from None
         except APIConnectionError:
             raise RemediationError("provider_unreachable", "Could not reach the AI provider.") from None
-        except APIStatusError:
-            raise RemediationError("provider_error", "The AI provider returned an error. Try again later.") from None
+        except APIStatusError as exc:
+            detail = _provider_error_detail(exc.body)
+            logger.warning("Groq request failed status=%s detail=%s", exc.status_code, detail or "no provider detail")
+            message = f"Groq returned HTTP {exc.status_code}."
+            if detail:
+                message = f"{message} {detail}"
+            raise RemediationError("provider_error", message) from None
 
         content = completion.choices[0].message.content if completion.choices else ""
-        output = parse_output(content or "")
+        if not content or not content.strip():
+            logger.warning("Groq remediation output rejected: empty completion")
+            raise RemediationError("empty_output", "Groq returned no text for the remediation.")
+        output = parse_output(content)
         logger.info("remediation generated model=%s prompt=%s", GROQ_DEFAULT_MODEL, REMEDIATION_PROMPT_VERSION)
         return {
             **output.model_dump(),

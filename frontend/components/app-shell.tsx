@@ -1,6 +1,6 @@
 "use client";
 
-import { BarChart3, ClipboardList, FilePlus2, FileText, Lightbulb, LogOut, Settings, ShieldCheck, Smartphone } from "lucide-react";
+import { BarChart3, ClipboardList, FilePlus2, FileText, Lightbulb, LogOut, Network, Settings, ShieldCheck, Smartphone } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
@@ -12,6 +12,7 @@ const NAV = [
   { href: "/upload", label: "New Scan", icon: FilePlus2 },
   { href: "/scans", label: "Scans", icon: Smartphone },
   { href: "/findings", label: "Findings", icon: ClipboardList },
+  { href: "/graph", label: "Security Graph", icon: Network },
   { href: "/remediations", label: "AI recommendations", icon: Lightbulb },
   { href: "/reports", label: "PDF reports", icon: FileText },
   { href: "/settings", label: "Settings", icon: Settings },
@@ -20,6 +21,7 @@ const NAV = [
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
+  const graphPage = pathname === "/graph";
   const [user, setUser] = useState<User | null>(null);
   const [checked, setChecked] = useState(false);
 
@@ -89,7 +91,9 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
           </div>
         </header>
-        <main className="mx-auto w-full max-w-6xl flex-1 px-6 py-8">{children}</main>
+        <main className={graphPage
+          ? "flex w-full flex-1 flex-col px-4 py-4 sm:px-5 sm:py-5"
+          : "mx-auto w-full max-w-6xl flex-1 px-6 py-8"}>{children}</main>
       </div>
     </div>
   );
