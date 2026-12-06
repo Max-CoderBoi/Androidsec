@@ -1,5 +1,6 @@
 """Scan routes: APK upload, listing, detail, retry, status polling and deletion."""
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,8 +16,9 @@ from app.core.constants import SCAN_STATUSES
 from app.core.errors import AppError, bad_request, conflict
 from app.core.security import scan_limiter
 from app.db.mongo import get_db, parse_object_id, serialize
+from app.services.gridfs_storage import delete_file, download_to_tempfile, file_exists, stream_in
 from app.services.scan_service import run_provider_scan
-from app.services.storage import random_storage_name, safe_original_name, stream_to_file, validate_apk, delete_within
+from app.services.storage import safe_original_name, validate_apk
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -67,18 +69,23 @@ def create_scan(
             headers={"Retry-After": str(int(retry) + 1)},
         )
 
-    stored_name = random_storage_name(".apk")
-    stored_path = settings.upload_dir / stored_name
-    sha256, size = stream_to_file(file.file, stored_path, settings.max_apk_bytes)
+    stored_id, sha256, size = stream_in(
+        db, file.file, settings.max_apk_bytes, kind="apks", original_name=original,
+    )
+    validation_path = None
     try:
-        validate_apk(stored_path)
-    except AppError:
-        stored_path.unlink(missing_ok=True)
+        validation_path = download_to_tempfile(db, stored_id, "apks", settings.upload_dir)
+        validate_apk(Path(validation_path))
+    except BaseException:
+        delete_file(db, stored_id, "apks")
         raise
+    finally:
+        if validation_path:
+            os.unlink(validation_path)
 
     existing = db.scans.find_one({"sha256": sha256, "user_id": user["id"]})
     if existing:
-        stored_path.unlink(missing_ok=True)
+        delete_file(db, stored_id, "apks")
         raise conflict(
             f"This APK was already uploaded (existing scan {existing['_id']}). Open that scan instead.",
             code="duplicate_apk",
@@ -88,7 +95,7 @@ def create_scan(
     doc = {
         "user_id": user["id"],
         "original_filename": original,
-        "storage_path": str(stored_path),
+        "storage_path": stored_id,
         "size_bytes": size,
         "sha256": sha256,
         "provider": "gomobsec",
@@ -108,7 +115,11 @@ def create_scan(
         "updated_at": now,
         "completed_at": None,
     }
-    scan_id = str(db.scans.insert_one(doc).inserted_id)
+    try:
+        scan_id = str(db.scans.insert_one(doc).inserted_id)
+    except BaseException:
+        delete_file(db, stored_id, "apks")
+        raise
     _schedule_static_scan(background, db, scan_id)
     return envelope(_public_scan(db.scans.find_one({"_id": parse_object_id(scan_id)})))
 
@@ -167,7 +178,7 @@ def start_scan(scan_id: str, background: BackgroundTasks, user: dict = Depends(g
     scan = load_scan_for_user(db, user, scan_id)
     if scan["status"] not in ("uploaded", "failed"):
         raise conflict(f"A scan in '{scan['status']}' state cannot be started.", "invalid_state")
-    if not Path(scan["storage_path"]).exists():
+    if not file_exists(db, scan["storage_path"], "apks"):
         raise conflict("The stored APK is no longer available. Upload the file again.", "file_missing")
     _schedule_static_scan(background, db, scan_id)
     return envelope(_public_scan(db.scans.find_one({"_id": scan["_id"]})))
@@ -194,17 +205,12 @@ def delete_scan(scan_id: str, user: dict = Depends(get_current_user), db: Databa
     scan = load_scan_for_user(db, user, scan_id)
     if scan["status"] == "running":
         raise conflict("A running scan cannot be deleted yet.", "invalid_state")
-    settings = get_settings()
-    delete_within(settings.upload_dir, Path(scan["storage_path"]))
+    delete_file(db, scan.get("storage_path"), "apks")
     for evidence in db.evidence.find({"scan_id": scan_id}):
-        if evidence.get("storage_path"):
-            delete_within(settings.evidence_dir, Path(evidence["storage_path"]))
+        delete_file(db, evidence.get("storage_path"), "evidence")
     for report in db.reports.find({"scan_id": scan_id}):
-        delete_within(settings.report_dir, Path(report["storage_path"]))
-    if scan.get("mobsf_report_path"):
-        delete_within(settings.storage_root / "mobsf_reports", Path(scan["mobsf_report_path"]))
-    if scan.get("provider_report_path"):
-        delete_within(settings.storage_root / "gomobsec_reports", Path(scan["provider_report_path"]))
+        delete_file(db, report.get("storage_path"), "reports")
+    delete_file(db, scan.get("provider_report_path"), "provider_reports")
 
     finding_ids = [str(f["_id"]) for f in db.findings.find({"scan_id": scan_id}, {"_id": 1})]
     db.remediations.delete_many({"finding_id": {"$in": finding_ids}})

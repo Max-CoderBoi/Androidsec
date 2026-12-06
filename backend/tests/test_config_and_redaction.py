@@ -1,4 +1,4 @@
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.constants import GROQ_DEFAULT_MODEL
 from app.core.redaction import redact
 
@@ -18,6 +18,16 @@ def test_missing_keys_mark_services_unconfigured_without_failing_startup():
     warnings = settings.validate_runtime()
     assert any("GROQ_API_KEY" in w for w in warnings)
     assert any("GOMOBSEC_API_KEY" in w for w in warnings)
+
+
+def test_storage_root_only_derives_temporary_directories(tmp_path, monkeypatch):
+    for variable in ("STORAGE_ROOT", "UPLOAD_DIR", "EVIDENCE_DIR", "REPORT_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    settings = Settings(_env_file=None, storage_root=tmp_path)
+
+    assert settings.upload_dir == tmp_path / "uploads"
+    assert settings.evidence_dir == tmp_path / "evidence"
+    assert settings.report_dir == tmp_path / "reports"
 
 
 def test_production_rejects_placeholder_jwt_secret(monkeypatch):

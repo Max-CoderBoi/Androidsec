@@ -23,9 +23,6 @@ async def lifespan(app: FastAPI):
     logging.basicConfig(level=settings.log_level.upper())
     for warning in settings.validate_runtime():
         logger.warning(warning)
-    settings.storage_root.mkdir(parents=True, exist_ok=True)
-    for directory in (settings.upload_dir, settings.evidence_dir, settings.report_dir):
-        directory.mkdir(parents=True, exist_ok=True)
     try:
         ensure_indexes(get_db())
     except Exception:  # noqa: BLE001 - API still starts so the dashboard can explain the problem

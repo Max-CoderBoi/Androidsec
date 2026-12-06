@@ -2,7 +2,7 @@
 
 AndroidSec is a web-based platform for static security assessment of Android APK files. It provides a complete workflow for authenticated users to upload APKs, run static scans through GoMobSec, review normalised findings, generate PDF reports, and request advisory AI remediation through Groq.
 
-The platform consists of a Next.js frontend and a FastAPI backend, with MongoDB used for application metadata and local storage used for APKs, evidence, and reports.
+The platform consists of a Next.js frontend and a FastAPI backend. MongoDB stores application data and file contents in GridFS.
 
 ## Key Features
 
@@ -12,7 +12,7 @@ The platform consists of a Next.js frontend and a FastAPI backend, with MongoDB 
 - **Finding management:** Severity summaries, finding details, evidence, correlations, and review status.
 - **Advisory AI remediation:** Groq-backed explanations and defensive fix suggestions for selected findings.
 - **PDF reports:** Generate and download reports from the scan or reports interface.
-- **Protected storage:** Randomised stored filenames and private local storage for uploaded APKs and reports.
+- **Protected storage:** APKs, evidence, and reports are stored in MongoDB GridFS with randomised filenames.
 - **Audit-friendly redaction:** Sensitive text is redacted before report and AI prompt processing.
 
 ## Technology Stack
@@ -44,13 +44,11 @@ Androidsec/
 │   └── lib/                # API client and shared types
 ├── scripts/
 │   └── start.ps1           # Windows launcher
-├── storage/
-│   ├── uploads/            # Uploaded APK files
-│   ├── evidence/           # Evidence files
-│   └── reports/            # Generated PDFs
 ├── .env.example
 └── README.md
 ```
+
+Uploaded APKs, evidence attachments, PDF reports, and raw GoMobSec reports are stored in MongoDB GridFS. A persistent application disk is not required for Render deployment. `STORAGE_ROOT`, `UPLOAD_DIR`, `EVIDENCE_DIR`, and `REPORT_DIR` are optional temporary-file location overrides only; defaults use the system temp directory, and the backend does not create these directories at startup.
 
 ## Prerequisites
 
@@ -214,6 +212,10 @@ The API key is used only by the backend and is never exposed to the browser. Pro
 | `GROQ_TIMEOUT_SECONDS` | Groq HTTP timeout in seconds | `30` |
 | `MAX_APK_SIZE_MB` | Maximum accepted APK size | `100` |
 | `MAX_EVIDENCE_SIZE_MB` | Maximum evidence file size | `15` |
+| `STORAGE_ROOT` | Temporary-file root override | System temp directory |
+| `UPLOAD_DIR` | APK validation/provider-upload temp directory | Under `STORAGE_ROOT` |
+| `EVIDENCE_DIR` | Evidence processing temp directory | Under `STORAGE_ROOT` |
+| `REPORT_DIR` | PDF generation temp directory | Under `STORAGE_ROOT` |
 
 Use a random JWT secret with at least 32 characters. In production, startup rejects a placeholder or weak secret.
 

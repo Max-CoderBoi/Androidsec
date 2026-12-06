@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.redaction import redact
 from app.services.finding_normalizer import normalize_gomobsec_findings
 from app.services.gomobsec_service import GoMobSecClient, GoMobSecError
+from app.services.gridfs_storage import delete_file, download_to_tempfile, save_bytes
 from app.services.storage import safe_original_name
 
 logger = logging.getLogger("androidsec.scan")
@@ -167,7 +168,6 @@ def run_provider_scan(db: Database, scan_id: str) -> None:
 
     mode = scan.get("analysis_type") or "static"
     set_status(db, oid, "running", error_summary=None, error_code=None)
-    apk_path = Path(scan["storage_path"])
     try:
         if not settings.gomobsec_enabled:
             raise GoMobSecError("provider_disabled", "GOMOBSEC_ENABLED is false in the backend .env file.")
@@ -185,7 +185,16 @@ def run_provider_scan(db: Database, scan_id: str) -> None:
                 provider_scan_id = previous_provider_id
                 logger.info("resuming existing GoMobSec scan id=%s", provider_scan_id)
             else:
-                submitted = client.submit_scan(apk_path, safe_original_name(scan["original_filename"]), mode)
+                try:
+                    apk_path = download_to_tempfile(db, scan["storage_path"], "apks", settings.upload_dir)
+                except FileNotFoundError:
+                    raise GoMobSecError("file_missing", "The stored APK is no longer available.") from None
+                try:
+                    submitted = client.submit_scan(
+                        Path(apk_path), safe_original_name(scan["original_filename"]), mode,
+                    )
+                finally:
+                    Path(apk_path).unlink(missing_ok=True)
                 provider_scan_id = submitted["scan_id"]
                 set_status(
                     db,
@@ -241,24 +250,29 @@ def run_provider_scan(db: Database, scan_id: str) -> None:
             findings_payload["findings"],
             provider_report,
         )
-        report_dir = settings.storage_root / "gomobsec_reports"
-        report_dir.mkdir(parents=True, exist_ok=True)
-        report_path = report_dir / f"{scan_id}.json"
         raw_result = {
             "scan": completed_status,
             "findings": findings_payload,
             "report": provider_report,
         }
-        report_path.write_text(json.dumps(raw_result, ensure_ascii=False), encoding="utf-8")
+        raw_result_bytes = json.dumps(raw_result, ensure_ascii=False).encode("utf-8")
+        delete_file(db, scan.get("provider_report_path"), "provider_reports")
+        report_id, _, _ = save_bytes(
+            db,
+            raw_result_bytes,
+            len(raw_result_bytes),
+            kind="provider_reports",
+            original_name=f"{scan_id}.json",
+        )
         set_status(
             db,
             oid,
             "running",
-            provider_report_path=str(report_path),
+            provider_report_path=report_id,
             raw_report_metadata={
                 "provider": "gomobsec",
                 "provider_scan_id": provider_scan_id,
-                "report_path": str(report_path),
+                "report_path": report_id,
             },
         )
 
@@ -290,7 +304,7 @@ def run_provider_scan(db: Database, scan_id: str) -> None:
             provider_status=completed_status.get("status"),
             provider_progress=completed_status.get("progress", 100),
             provider_retry_at=None,
-            provider_report_path=str(report_path),
+            provider_report_path=report_id,
             package_name=_report_value(provider_report, completed_status, "package_name"),
             version_name=_report_value(provider_report, completed_status, "version_name"),
             app_name=_report_value(provider_report, completed_status, "app_name"),
@@ -299,7 +313,7 @@ def run_provider_scan(db: Database, scan_id: str) -> None:
             raw_report_metadata={
                 "provider": "gomobsec",
                 "provider_scan_id": provider_scan_id,
-                "report_path": str(report_path),
+                "report_path": report_id,
             },
             summary={
                 "finding_count": len(findings),

@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import httpx
 import mongomock
@@ -8,6 +7,7 @@ from bson import ObjectId
 
 from app.services.finding_normalizer import normalize_gomobsec_findings
 from app.services.gomobsec_service import GoMobSecClient, GoMobSecError
+from app.services.gridfs_storage import open_download_stream, save_bytes
 
 SAMPLE_FINDINGS = [
     {
@@ -332,11 +332,10 @@ def test_pipeline_persists_provider_status_report_and_normalized_findings(tmp_pa
     get_settings.cache_clear()
     db = mongomock.MongoClient()["androidsec_test"]
     scan_id = ObjectId()
-    apk_path = tmp_path / "stored.apk"
-    apk_path.write_bytes(b"test")
+    apk_id, _, _ = save_bytes(db, b"test", 100, kind="apks", original_name="demo.apk")
     db.scans.insert_one({
         "_id": scan_id,
-        "storage_path": str(apk_path),
+        "storage_path": apk_id,
         "original_filename": "demo.apk",
         "analysis_type": "static",
         "status": "queued",
@@ -379,7 +378,8 @@ def test_pipeline_persists_provider_status_report_and_normalized_findings(tmp_pa
     assert scan["summary"]["finding_count"] == 2
     finding = db.findings.find_one({"scan_id": str(scan_id)})
     assert finding["source"] == "GoMobSec"
-    saved_report = json.loads(Path(scan["provider_report_path"]).read_text(encoding="utf-8"))
+    with open_download_stream(db, scan["provider_report_path"], "provider_reports") as report_stream:
+        saved_report = json.loads(report_stream.read())
     assert saved_report["report"] == SAMPLE_REPORT
 
 
@@ -392,11 +392,10 @@ def test_pipeline_retains_raw_report_and_fails_if_findings_are_not_normalizable(
     get_settings.cache_clear()
     db = mongomock.MongoClient()["androidsec_test"]
     scan_id = ObjectId()
-    apk_path = tmp_path / "stored.apk"
-    apk_path.write_bytes(b"test")
+    apk_id, _, _ = save_bytes(db, b"test", 100, kind="apks", original_name="demo.apk")
     db.scans.insert_one({
         "_id": scan_id,
-        "storage_path": str(apk_path),
+        "storage_path": apk_id,
         "original_filename": "demo.apk",
         "analysis_type": "static",
         "status": "queued",
@@ -428,7 +427,8 @@ def test_pipeline_retains_raw_report_and_fails_if_findings_are_not_normalizable(
     assert scan["status"] == "failed"
     assert scan["error_code"] == "incomplete_report"
     assert "provider_report_path" in scan
-    saved_report = json.loads(Path(scan["provider_report_path"]).read_text(encoding="utf-8"))
+    with open_download_stream(db, scan["provider_report_path"], "provider_reports") as report_stream:
+        saved_report = json.loads(report_stream.read())
     assert saved_report["findings"]["findings"][0]["opaque_provider_field"] == "value"
 
 
@@ -441,11 +441,10 @@ def test_retry_resumes_an_active_provider_scan_without_resubmitting(tmp_path, mo
     get_settings.cache_clear()
     db = mongomock.MongoClient()["androidsec_test"]
     scan_id = ObjectId()
-    apk_path = tmp_path / "stored.apk"
-    apk_path.write_bytes(b"test")
+    apk_id, _, _ = save_bytes(db, b"test", 100, kind="apks", original_name="demo.apk")
     db.scans.insert_one({
         "_id": scan_id,
-        "storage_path": str(apk_path),
+        "storage_path": apk_id,
         "original_filename": "demo.apk",
         "analysis_type": "static",
         "status": "failed",

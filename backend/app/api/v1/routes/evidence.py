@@ -3,6 +3,8 @@
 No route executes Frida scripts or shell commands. Evidence stays an analyst observation until reviewed.
 """
 
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,11 +14,12 @@ from pymongo.database import Database
 from app.api.deps import envelope, get_current_user, load_scan_for_user, paginate_meta
 from app.core.config import get_settings
 from app.core.constants import EVIDENCE_TYPES, TEXT_EVIDENCE_EXTENSIONS
-from app.core.errors import AppError, bad_request, not_found
+from app.core.errors import bad_request, not_found
 from app.core.redaction import redact, truncate
 from app.db.mongo import get_db, parse_object_id, serialize
-from app.services.storage import (check_evidence_extension, delete_within, random_storage_name, safe_original_name,
-                                  sha256_file, stream_to_file, validate_evidence_content)
+from app.services.gridfs_storage import delete_file, stream_in
+from app.services.storage import (check_evidence_extension, safe_original_name, stream_to_file,
+                                  validate_evidence_content)
 
 router = APIRouter(tags=["evidence"])
 
@@ -81,11 +84,15 @@ def add_evidence(
         "excerpt": "", "author_id": user["id"], "created_at": timestamp,
     }
 
+    stored_gridfs_id = None
     if file and file.filename:
         extension = check_evidence_extension(file.filename)
-        stored = settings.evidence_dir / random_storage_name(extension)
-        _, size = stream_to_file(file.file, stored, settings.max_evidence_bytes)
+        settings.evidence_dir.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(suffix=extension, dir=settings.evidence_dir)
+        os.close(descriptor)
+        stored = Path(temp_name)
         try:
+            stream_to_file(file.file, stored, settings.max_evidence_bytes)
             if extension in TEXT_EVIDENCE_EXTENSIONS:
                 text = stored.read_text(encoding="utf-8", errors="replace")
                 redacted = redact(text)
@@ -93,13 +100,27 @@ def add_evidence(
                 doc["excerpt"] = truncate(redacted, 2000)
             else:
                 validate_evidence_content(stored, extension)
-            doc.update({"storage_path": str(stored), "original_filename": safe_original_name(file.filename),
-                        "size_bytes": stored.stat().st_size, "sha256": sha256_file(stored)})
-        except AppError:
-            stored.unlink(missing_ok=True)
+            with stored.open("rb") as source:
+                stored_gridfs_id, digest, size = stream_in(
+                    db,
+                    source,
+                    None,
+                    kind="evidence",
+                    original_name=safe_original_name(file.filename),
+                )
+            doc.update({"storage_path": stored_gridfs_id, "original_filename": safe_original_name(file.filename),
+                        "size_bytes": size, "sha256": digest})
+        except BaseException:
+            delete_file(db, stored_gridfs_id, "evidence")
             raise
+        finally:
+            stored.unlink(missing_ok=True)
 
-    inserted = db.evidence.insert_one(doc)
+    try:
+        inserted = db.evidence.insert_one(doc)
+    except BaseException:
+        delete_file(db, stored_gridfs_id, "evidence")
+        raise
     return envelope(_public(db.evidence.find_one({"_id": inserted.inserted_id})))
 
 
@@ -133,7 +154,6 @@ def get_evidence(evidence_id: str, user: dict = Depends(get_current_user), db: D
 @router.delete("/evidence/{evidence_id}", summary="Delete evidence and its stored file")
 def delete_evidence(evidence_id: str, user: dict = Depends(get_current_user), db: Database = Depends(get_db)) -> dict:
     doc = _load_evidence(db, user, evidence_id)
-    if doc.get("storage_path"):
-        delete_within(get_settings().evidence_dir, Path(doc["storage_path"]))
+    delete_file(db, doc.get("storage_path"), "evidence")
     db.evidence.delete_one({"_id": doc["_id"]})
     return envelope({"deleted": True, "id": evidence_id})

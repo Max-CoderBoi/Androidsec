@@ -157,6 +157,40 @@ def test_valid_upload_creates_scan_and_duplicate_is_conflict(client, mongo_db):
     assert duplicate.json()["error"]["code"] == "duplicate_apk"
 
 
+def test_report_download_streams_from_gridfs_and_scan_delete_cleans_files(client, mongo_db):
+    from bson import ObjectId
+
+    from app.services.gridfs_storage import save_bytes
+
+    user_id = _user(mongo_db, "gridfs-report@example.com")
+    headers = _login(client, "gridfs-report@example.com")
+    scan_id = ObjectId()
+    apk_id, _, _ = save_bytes(mongo_db, b"apk", 100, kind="apks", original_name="demo.apk")
+    evidence_id, _, _ = save_bytes(mongo_db, b"evidence", 100, kind="evidence", original_name="capture.txt")
+    mongo_db.scans.insert_one({
+        "_id": scan_id, "user_id": user_id, "storage_path": apk_id,
+        "original_filename": "demo.apk", "status": "completed", "analysis_type": "static",
+        "sha256": "a" * 64, "created_at": datetime.now(timezone.utc),
+    })
+    mongo_db.evidence.insert_one({"scan_id": str(scan_id), "storage_path": evidence_id})
+
+    created = client.post(f"/api/v1/scans/{scan_id}/reports", headers=headers)
+    assert created.status_code == 201, created.text
+    report = created.json()["data"]
+    assert "storage_path" not in report
+
+    download = client.get(f"/api/v1/reports/{report['id']}/download", headers=headers)
+    assert download.status_code == 200
+    assert download.content.startswith(b"%PDF")
+    assert "attachment" in download.headers["content-disposition"]
+    assert mongo_db["_test_gridfs_reports"].count_documents({}) == 1
+
+    deleted = client.delete(f"/api/v1/scans/{scan_id}", headers=headers)
+    assert deleted.status_code == 200
+    for kind in ("apks", "evidence", "reports"):
+        assert mongo_db[f"_test_gridfs_{kind}"].count_documents({}) == 0
+
+
 def test_accounts_cannot_see_each_others_scans(client, mongo_db):
     _user(mongo_db, "owner@example.com")
     _user(mongo_db, "other@example.com")

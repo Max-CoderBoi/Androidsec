@@ -1,10 +1,12 @@
 """Reports, dashboard aggregates and system/configuration status."""
 
+import os
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pymongo.database import Database
 
 from app.api.deps import envelope, get_current_user, load_scan_for_user, paginate_meta
@@ -12,9 +14,9 @@ from app.core.config import get_settings
 from app.core.constants import GROQ_DEFAULT_MODEL, SEVERITIES
 from app.core.errors import conflict, not_found
 from app.db.mongo import get_db, parse_object_id, serialize
+from app.services.gridfs_storage import delete_file, open_download_stream, stream_in
 from app.services.gomobsec_service import GoMobSecClient
 from app.services.report_service import build_report
-from app.services.storage import random_storage_name, sha256_file
 
 router = APIRouter(tags=["reports", "dashboard", "system"])
 
@@ -38,16 +40,30 @@ def create_report(scan_id: str, user: dict = Depends(get_current_user), db: Data
                                            "generated_at": latest["generated_at"].isoformat(),
                                            "finding_title": finding["title"], "severity": finding.get("severity")}
 
-    filename = random_storage_name(".pdf")
-    path = settings.report_dir / filename
-    build_report(path, {**serialize(scan), "original_filename": scan["original_filename"]}, findings,
-                 evidence, correlations, remediations, TOOL_VERSIONS)
-    report = {
-        "scan_id": scan_id, "report_filename": f"androidsec-report-{scan_id[-8:]}.pdf",
-        "storage_path": str(path), "sha256": sha256_file(path), "size_bytes": path.stat().st_size,
-        "created_at": datetime.now(timezone.utc), "created_by": user["id"],
-    }
-    inserted = db.reports.insert_one(report)
+    report_filename = f"androidsec-report-{scan_id[-8:]}.pdf"
+    settings.report_dir.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(suffix=".pdf", dir=settings.report_dir)
+    os.close(descriptor)
+    path = Path(temp_name)
+    gridfs_id = None
+    try:
+        build_report(path, {**serialize(scan), "original_filename": scan["original_filename"]}, findings,
+                     evidence, correlations, remediations, TOOL_VERSIONS)
+        with path.open("rb") as source:
+            gridfs_id, digest, size = stream_in(
+                db, source, None, kind="reports", original_name=report_filename,
+            )
+        report = {
+            "scan_id": scan_id, "report_filename": report_filename,
+            "storage_path": gridfs_id, "sha256": digest, "size_bytes": size,
+            "created_at": datetime.now(timezone.utc), "created_by": user["id"],
+        }
+        inserted = db.reports.insert_one(report)
+    except BaseException:
+        delete_file(db, gridfs_id, "reports")
+        raise
+    finally:
+        path.unlink(missing_ok=True)
     return envelope(_public_report(db.reports.find_one({"_id": inserted.inserted_id})))
 
 
@@ -73,10 +89,23 @@ def download_report(report_id: str, user: dict = Depends(get_current_user), db: 
         raise not_found("Report not found.", "report_not_found")
     if doc.get("created_by") != user["id"]:
         raise not_found("Report not found.", "report_not_found")
-    path = Path(doc["storage_path"]).resolve()
-    if get_settings().report_dir.resolve() not in path.parents or not path.exists():
+    try:
+        file_stream = open_download_stream(db, doc.get("storage_path", ""), "reports")
+    except FileNotFoundError:
         raise not_found("Report file is no longer available.", "report_file_missing")
-    return FileResponse(path, media_type="application/pdf", filename=doc["report_filename"])
+
+    def content():
+        try:
+            while chunk := file_stream.read(1024 * 1024):
+                yield chunk
+        finally:
+            file_stream.close()
+
+    return StreamingResponse(
+        content(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{doc["report_filename"]}"'},
+    )
 
 
 @router.get("/dashboard/summary", summary="Aggregate statistics from stored data")

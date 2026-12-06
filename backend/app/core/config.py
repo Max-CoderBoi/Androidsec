@@ -1,14 +1,16 @@
 """Typed settings loaded from the root .env file."""
 
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 PLACEHOLDER_SECRET = "replace_with_a_long_random_secret_before_running"
+TEMP_STORAGE_ROOT = Path(tempfile.gettempdir()) / "androidsec"
 
 
 class Settings(BaseSettings):
@@ -49,12 +51,22 @@ class Settings(BaseSettings):
             raise ValueError("GOMOBSEC_BASE_URL must be an HTTPS base URL without credentials, query, or fragment.")
         return value
 
-    storage_root: Path = ROOT_DIR / "storage"
-    upload_dir: Path = ROOT_DIR / "storage" / "uploads"
-    evidence_dir: Path = ROOT_DIR / "storage" / "evidence"
-    report_dir: Path = ROOT_DIR / "storage" / "reports"
+    storage_root: Path = TEMP_STORAGE_ROOT
+    upload_dir: Path = TEMP_STORAGE_ROOT / "uploads"
+    evidence_dir: Path = TEMP_STORAGE_ROOT / "evidence"
+    report_dir: Path = TEMP_STORAGE_ROOT / "reports"
     max_apk_size_mb: int = Field(default=100, gt=0)
     max_evidence_size_mb: int = Field(default=15, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_temp_paths(cls, values: dict) -> dict:
+        if isinstance(values, dict) and "storage_root" in values:
+            root = Path(values["storage_root"])
+            values.setdefault("upload_dir", root / "uploads")
+            values.setdefault("evidence_dir", root / "evidence")
+            values.setdefault("report_dir", root / "reports")
+        return values
 
     @field_validator("upload_dir", "evidence_dir", "report_dir", "storage_root", mode="before")
     @classmethod
